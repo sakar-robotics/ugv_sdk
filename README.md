@@ -14,6 +14,55 @@ robot and receiving the latest robot state. The repository is a joint effort by 
 Please create an issue on Github at https://github.com/westonrobot/ugv_sdk/issues if you encounter any problems when
 using the packages.
 
+## Sakar Robotics fork
+
+This is the [sakar-robotics](https://github.com/sakar-robotics) fork of
+[agilexrobotics/ugv_sdk](https://github.com/agilexrobotics/ugv_sdk). It carries
+fixes the robot stack needs that upstream does not have yet; everything else is
+unchanged. See [CHANGELOG.md](./CHANGELOG.md) for what differs.
+
+### Port closing on an I/O error
+
+`AsyncCAN` and `AsyncSerial` close themselves when a read (or, for serial, a
+write) fails, for example when a CAN interface goes down or a USB-serial device
+is unplugged. That close runs on the port's own I/O thread. Upstream joins the
+I/O thread there, which throws `std::system_error` ("Resource deadlock
+avoided") and aborts the process. In this fork:
+
+* the port closes without aborting, logs the error to `stderr` and
+  `IsOpened()` returns `false`;
+* the I/O thread is joined later from the owner's thread, by the next `Open()`
+  or by the destructor;
+* `Open()` can be called again on the same object once the device is back.
+
+Code that owns a port (for example a robot driver) can therefore poll
+`IsOpened()` or watch its feedback go stale and reconnect, instead of being
+restarted.
+
+### Tests
+
+The unit tests build with plain CMake (they need the `test/googletest`
+submodule):
+
+```bash
+git submodule update --init test/googletest
+cmake -S . -B build -DBUILD_TESTING=ON
+cmake --build build --target utests
+./build/bin/utests
+```
+
+`AsyncSerialClose` uses a pseudo-terminal and runs anywhere.
+`AsyncCANClose` takes a virtual CAN interface down and up, so it needs the
+`vcan` kernel module (`sudo modprobe vcan`) and `CAP_NET_ADMIN`; it is skipped
+unless `UGV_SDK_TEST_VCAN` names the interface it may create, for example:
+
+```bash
+sudo UGV_SDK_TEST_VCAN=vcan_utest ./build/bin/utests --gtest_filter='Async*'
+```
+
+`HunterV1CommandTest.MotionAngularCommandTest` fails on upstream too; it is not
+part of this fork's changes.
+
 ## Supported Platforms
 ### Software environments
 
