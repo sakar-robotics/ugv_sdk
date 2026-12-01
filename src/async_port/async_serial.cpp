@@ -32,6 +32,11 @@ void AsyncSerial::SetHardwareFlowControl(bool enabled) { hwflow_ = enabled; }
 bool AsyncSerial::Open() {
   using SPB = asio::serial_port_base;
 
+  // An I/O error closes the port from the I/O thread, which then exits without
+  // being joined (see Close()). Reap it before starting a new one: assigning
+  // to a joinable std::thread calls std::terminate().
+  if (io_thread_.joinable()) Close();
+
   try {
     serial_port_.open(port_);
 
@@ -77,18 +82,38 @@ bool AsyncSerial::Open() {
 
 void AsyncSerial::Close() {
   io_context_.stop();
-  if (io_thread_.joinable()) io_thread_.join();
-  io_context_.reset();
-  
-  if (IsOpened()) {
-    serial_port_.cancel();
-    serial_port_.close();
+
+  if (IsIoThread()) {
+    // Called from a read or write handler (an I/O error, e.g. the device was
+    // unplugged). A thread cannot join itself: std::thread::join() would throw
+    // EDEADLK ("Resource deadlock avoided") and the uncaught exception would
+    // abort the process. The stopped io_context ends this thread once the
+    // handler returns; Open() or the destructor joins it from the owner.
+    ReleasePort();
+    return;
   }
 
-  port_opened_ = false;
+  if (io_thread_.joinable()) io_thread_.join();
+  io_context_.reset();
+  ReleasePort();
 }
 
 bool AsyncSerial::IsOpened() const { return serial_port_.is_open(); }
+
+bool AsyncSerial::IsIoThread() const {
+  return std::this_thread::get_id() == io_thread_.get_id();
+}
+
+void AsyncSerial::ReleasePort() {
+  // The error_code overloads: on the I/O thread a throw would escape the
+  // handler and abort the process just like the self-join did.
+  if (serial_port_.is_open()) {
+    asio::error_code ignored;
+    serial_port_.cancel(ignored);
+    serial_port_.close(ignored);
+  }
+  port_opened_ = false;
+}
 
 void AsyncSerial::DefaultReceiveCallback(uint8_t *data, const size_t bufsize,
                                          size_t len) {}
@@ -99,6 +124,8 @@ void AsyncSerial::ReadFromPort() {
       asio::buffer(rx_buf_),
       [sthis](asio::error_code error, size_t bytes_transferred) {
         if (error) {
+          std::cerr << "AsyncSerial: reading " << sthis->port_ << " failed ("
+                    << error.message() << "), closing the port" << std::endl;
           sthis->Close();
           return;
         }
@@ -128,6 +155,8 @@ void AsyncSerial::WriteToPort(bool check_if_busy) {
       asio::buffer(tx_buf_, len),
       [sthis](asio::error_code error, size_t bytes_transferred) {
         if (error) {
+          std::cerr << "AsyncSerial: writing " << sthis->port_ << " failed ("
+                    << error.message() << "), closing the port" << std::endl;
           sthis->Close();
           return;
         }

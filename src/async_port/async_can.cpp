@@ -25,6 +25,11 @@ AsyncCAN::AsyncCAN(std::string can_port)
 AsyncCAN::~AsyncCAN() { Close(); }
 
 bool AsyncCAN::Open() {
+  // A read error closes the port from the I/O thread, which then exits without
+  // being joined (see Close()). Reap it before starting a new one: assigning
+  // to a joinable std::thread calls std::terminate().
+  if (io_thread_.joinable()) Close();
+
   try {
     const size_t iface_name_size = strlen(port_.c_str()) + 1;
     if (iface_name_size > IFNAMSIZ) return false;
@@ -83,17 +88,41 @@ bool AsyncCAN::Open() {
 
 void AsyncCAN::Close() {
   io_context_.stop();
+
+  if (IsIoThread()) {
+    // Called from a read handler (a read error, e.g. the CAN interface went
+    // down). A thread cannot join itself: std::thread::join() would throw
+    // EDEADLK ("Resource deadlock avoided") and the uncaught exception would
+    // abort the process. The stopped io_context ends this thread once the
+    // handler returns; Open() or the destructor joins it from the owner.
+    ReleasePort();
+    return;
+  }
+
   if (io_thread_.joinable()) io_thread_.join();
   io_context_.reset();
-  
-  // release port fd
-  const int close_result = ::close(can_fd_);
-  can_fd_ = -1;
-
-  port_opened_ = false;
+  ReleasePort();
 }
 
 bool AsyncCAN::IsOpened() const { return port_opened_; }
+
+bool AsyncCAN::IsIoThread() const {
+  return std::this_thread::get_id() == io_thread_.get_id();
+}
+
+void AsyncCAN::ReleasePort() {
+  // Once assigned, the stream owns can_fd_: close it through the stream only,
+  // so the descriptor is closed exactly once (closing the raw fd as well would
+  // let the stream later close whatever reused that number).
+  asio::error_code ignored;
+  if (socketcan_stream_.is_open()) {
+    socketcan_stream_.close(ignored);
+  } else if (can_fd_ >= 0) {
+    ::close(can_fd_);
+  }
+  can_fd_ = -1;
+  port_opened_ = false;
+}
 
 void AsyncCAN::DefaultReceiveCallback(can_frame *rx_frame) {
   std::cout << std::hex << rx_frame->can_id << "  ";
@@ -109,6 +138,8 @@ void AsyncCAN::ReadFromPort(struct can_frame &rec_frame,
       asio::buffer(&rec_frame, sizeof(rec_frame)),
       [sthis](asio::error_code error, size_t bytes_transferred) {
         if (error) {
+          std::cerr << "AsyncCAN: reading " << sthis->port_ << " failed ("
+                    << error.message() << "), closing the port" << std::endl;
           sthis->Close();
           return;
         }

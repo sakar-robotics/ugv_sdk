@@ -39,7 +39,12 @@ class AsyncSerial : public std::enable_shared_from_this<AsyncSerial> {
   void SetBaudRate(unsigned baudrate);
   void SetHardwareFlowControl(bool enabled);
 
+  /// Opens the serial port and starts the I/O thread. Can be called again
+  /// after the port was closed, including after an I/O error closed it.
   bool Open();
+  /// Stops the I/O thread and closes the port. Safe to call from the I/O
+  /// thread itself (a read or write error does so); that thread is then
+  /// joined by the next Open() or by the destructor.
   void Close();
   bool IsOpened() const;
 
@@ -71,6 +76,8 @@ class AsyncSerial : public std::enable_shared_from_this<AsyncSerial> {
   std::recursive_mutex tx_mutex_;
   bool tx_in_progress_ = false;
 
+  bool IsIoThread() const;
+  void ReleasePort();
   void DefaultReceiveCallback(uint8_t *data, const size_t bufsize, size_t len);
   void ReadFromPort();
   void WriteToPort(bool check_if_busy);
